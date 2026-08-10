@@ -1,0 +1,6 @@
+{
+  "name": "运输问题智能决策系统",
+  "description": "专为运输问题（Transportation Problem）设计的可视化求解、Python核心刚性验证与AI商业洞察系统，支持表上作业法（西北角法/伏格尔法）分步演示与多维切片分析。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
