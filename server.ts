@@ -148,6 +148,22 @@ ${tsResult?.dummyDestinationAdded ? "\n*提示：系统自动新增了【虚拟�
   }
 });
 
+// Helper to format JavaScript values as valid Python literals (True/False/None)
+function toPythonLiteral(val: any): string {
+  if (val === null || val === undefined) return "None";
+  if (typeof val === "boolean") return val ? "True" : "False";
+  if (typeof val === "number") return String(val);
+  if (typeof val === "string") return JSON.stringify(val);
+  if (Array.isArray(val)) {
+    return "[" + val.map(toPythonLiteral).join(", ") + "]";
+  }
+  if (typeof val === "object") {
+    const entries = Object.entries(val).map(([k, v]) => `${JSON.stringify(k)}: ${toPythonLiteral(v)}`);
+    return "{" + entries.join(", ") + "}";
+  }
+  return String(val);
+}
+
 // Helper to generate runnable python code
 function generatePythonScript(
   supply: number[],
@@ -160,96 +176,278 @@ function generatePythonScript(
   const m = supply.length;
   const n = demand.length;
   
-  return `import sys
+  return `"""
+================================================================================
+Transportation Problem Optimizer & Dual Rigidity Verification
+Solved using PuLP (Simplex/MILP) and SciPy (HiGHS Dual Simplex)
+--------------------------------------------------------------------------------
+Dependencies (Auto-detected, install via: pip install pulp scipy matplotlib):
+    - pulp: Linear programming modeling & CBC solver
+    - scipy: HiGHS Dual Simplex exact linear solver
+    - matplotlib: Flow network & capacity visualization (English labels only)
+================================================================================
+"""
+
+import sys
+import os
+
+# Check installed packages
 try:
     import pulp
-    import scipy.optimize
-    HAS_LIBS = True
+    HAS_PULP = True
 except ImportError:
-    HAS_LIBS = False
+    HAS_PULP = False
+
+try:
+    import scipy.optimize
+    import numpy as np
+    HAS_SCIPY = True
+except ImportError:
+    HAS_SCIPY = False
+
+try:
+    import matplotlib.pyplot as plt
+    HAS_MATPLOTLIB = True
+except ImportError:
+    HAS_MATPLOTLIB = False
+
 
 def solve_transportation():
-    # 产地与销地基本信息
-    supply_names = ${JSON.stringify(supplyNames)}
-    demand_names = ${JSON.stringify(demandNames)}
-    supply = ${JSON.stringify(supply)}
-    demand = ${JSON.stringify(demand)}
-    costs = ${JSON.stringify(costs)}
-    prohibited_grid = ${JSON.stringify(prohibitedGrid || null)}
+    # 1. Model Configuration & Data
+    supply_names = ${toPythonLiteral(supplyNames)}
+    demand_names = ${toPythonLiteral(demandNames)}
+    supply = ${toPythonLiteral(supply)}
+    demand = ${toPythonLiteral(demand)}
+    costs = ${toPythonLiteral(costs)}
+    prohibited_grid = ${toPythonLiteral(prohibitedGrid || null)}
     
     m, n = len(supply), len(demand)
     
-    # Apply penalty cost to prohibited routes in Python costs as well
+    print("=" * 68)
+    print("  TRANSPORTATION PROBLEM: RIGID DUAL SIMPLEX VERIFICATION ENGINE")
+    print("=" * 68)
+    print(f"Network Dimensions : {m} Origins (Supply) x {n} Destinations (Demand)")
+    print(f"Total Supply       : {sum(supply):,.2f} units")
+    print(f"Total Demand       : {sum(demand):,.2f} units")
+    if sum(supply) == sum(demand):
+        print("Balance Status     : Balanced (Supply == Demand)")
+    elif sum(supply) > sum(demand):
+        print(f"Balance Status     : Excess Supply (+{sum(supply) - sum(demand):,.2f} units)")
+    else:
+        print(f"Balance Status     : Excess Demand (Deficit: {sum(demand) - sum(supply):,.2f} units)")
+    print("-" * 68)
+    
+    # Apply penalty cost to prohibited routes
+    working_costs = [row[:] for row in costs]
     if prohibited_grid:
         for r in range(m):
             for c in range(n):
                 if r < len(prohibited_grid) and c < len(prohibited_grid[r]) and prohibited_grid[r][c]:
-                    costs[r][c] = 999999
+                    working_costs[r][c] = 1e7
 
-    print("=== Python PuLP & SciPy 核心刚性双向验证 ===")
-    print(f"数据维度: {m} 个产地, {n} 个销地")
-    print(f"总供应能力: {sum(supply)} | 总市场需求: {sum(demand)}")
-    
-    # 1. 使用 PuLP 建模求解
-    if HAS_LIBS:
-        # 创建最小化问题
+    opt_cost_pulp = None
+    allocation_matrix = [[0.0 for _ in range(n)] for _ in range(m)]
+
+    # --------------------------------------------------------------------------
+    # 2. Solver Engine 1: PuLP Modeling
+    # --------------------------------------------------------------------------
+    if HAS_PULP:
         prob = pulp.LpProblem("Transportation_Cost_Minimization", pulp.LpMinimize)
         
-        # 决策变量 X[i][j]
+        # Decision variables: x_i_j >= 0
         x = [[pulp.LpVariable(f"x_{i}_{j}", lowBound=0, cat='Continuous') for j in range(n)] for i in range(m)]
         
-        # 目标函数: 最小化总运费
-        prob += pulp.lpSum(x[i][j] * costs[i][j] for i in range(m) for j in range(n)), "Total_Cost"
+        # Objective Function: Min Sum(x_ij * cost_ij)
+        prob += pulp.lpSum(x[i][j] * working_costs[i][j] for i in range(m) for j in range(n)), "Total_Transportation_Cost"
         
-        # 约束条件 1: 满足供应上限 (或等于，取决于是否平衡)
-        # 为兼容不平衡，采用不等式约束
+        # Supply limit constraints
         for i in range(m):
             prob += pulp.lpSum(x[i][j] for j in range(n)) <= supply[i], f"Supply_Limit_{i}"
             
-        # 约束条件 2: 满足最低需求
+        # Demand requirement constraints
         for j in range(n):
             prob += pulp.lpSum(x[i][j] for i in range(m)) >= demand[j], f"Demand_Requirement_{j}"
             
-        # 禁运约束条件 (Prohibited routes constraint)
+        # Prohibited route constraints (enforce x_ij = 0)
         if prohibited_grid:
             for i in range(m):
                 for j in range(n):
                     if i < len(prohibited_grid) and j < len(prohibited_grid[i]) and prohibited_grid[i][j]:
                         prob += x[i][j] == 0, f"Prohibited_Route_{i}_{j}"
 
-        # 求解
+        # Solve
         status = prob.solve(pulp.PULP_CBC_CMD(msg=False))
-        opt_cost = pulp.value(prob.objective)
+        opt_cost_pulp = pulp.value(prob.objective)
         
-        print(f"\\n[PuLP 求解成功]")
-        print(f"求解状态 (Status): {pulp.LpStatus[status]}")
-        print(f"全局最优总运费 (Optimal Cost): {opt_cost}")
-        print("\\n具体流向方案 (Flow Allocation):")
+        print(f"[PuLP Solver] Status: {pulp.LpStatus[status]}")
+        print(f"[PuLP Solver] Optimal Total Cost: {opt_cost_pulp:,.2f}")
         
-        allocation = []
         for i in range(m):
-            row_alloc = []
             for j in range(n):
                 val = pulp.value(x[i][j])
-                row_alloc.append(val)
-                if val > 0:
-                    print(f"  - 从 [{supply_names[i]}] 运送 {val:.1f} 单位到 [{demand_names[j]}] (单位运费: {costs[i][j]})")
-            allocation.append(row_alloc)
-            
-        return opt_cost, allocation
+                if val is not None and val > 1e-6:
+                    allocation_matrix[i][j] = float(val)
     else:
-        # Fallback explanation if library not present (can be simulated or printed)
-        print("\\n[环境提示] 系统未检测到 pulp 或 scipy 库。")
-        print("以下为自动生成的 Python 数学规划核心逻辑：")
-        print("----------------------------------------")
-        print("  import pulp")
-        print("  prob = pulp.LpProblem('Transportation_Cost', pulp.LpMinimize)")
-        print("  # 定义决策变量")
-        print("  X = LpVariable.dicts('Route', (origins, destinations), lowBound=0)")
-        print("  # 设定目标函数与约束...")
-        print("  prob.solve()")
-        print("----------------------------------------")
-        return None, None
+        print("[Notice] PuLP package not found. Run 'pip install pulp' to enable PuLP CBC solver.")
+
+    # --------------------------------------------------------------------------
+    # 3. Solver Engine 2: SciPy linprog (HiGHS Dual Simplex)
+    # --------------------------------------------------------------------------
+    opt_cost_scipy = None
+    if HAS_SCIPY:
+        # Flattened cost vector (c) of size (m * n)
+        c = np.array([working_costs[i][j] for i in range(m) for j in range(n)])
+        
+        # Inequality constraints: A_ub @ x <= b_ub
+        # Supply constraints: sum_j x_ij <= supply_i
+        # Demand constraints: - sum_i x_ij <= - demand_j
+        A_ub = []
+        b_ub = []
+        
+        # Supply constraints
+        for i in range(m):
+            row = [0] * (m * n)
+            for j in range(n):
+                row[i * n + j] = 1
+            A_ub.append(row)
+            b_ub.append(supply[i])
+            
+        # Demand constraints (converted to <= by multiplying -1)
+        for j in range(n):
+            row = [0] * (m * n)
+            for i in range(m):
+                row[i * n + j] = -1
+            A_ub.append(row)
+            b_ub.append(-demand[j])
+            
+        # Bounds: x_ij >= 0, or x_ij = 0 if prohibited
+        bounds = []
+        for i in range(m):
+            for j in range(n):
+                if prohibited_grid and i < len(prohibited_grid) and j < len(prohibited_grid[i]) and prohibited_grid[i][j]:
+                    bounds.append((0, 0))
+                else:
+                    bounds.append((0, None))
+                    
+        res = scipy.optimize.linprog(c, A_ub=A_ub, b_ub=b_ub, bounds=bounds, method='highs')
+        if res.success:
+            opt_cost_scipy = res.fun
+            print(f"[SciPy HiGHS] Status: {res.message}")
+            print(f"[SciPy HiGHS] Optimal Total Cost: {opt_cost_scipy:,.2f}")
+            if opt_cost_pulp is None:
+                allocation_matrix = res.x.reshape((m, n)).tolist()
+    else:
+        print("[Notice] SciPy package not found. Run 'pip install scipy' to enable HiGHS solver.")
+
+    # --------------------------------------------------------------------------
+    # 4. Results & Allocation Summary Table
+    # --------------------------------------------------------------------------
+    final_cost = opt_cost_pulp if opt_cost_pulp is not None else opt_cost_scipy
+    print("-" * 68)
+    print("OPTIMAL TRANSPORTATION ROUTING SCHEDULE:")
+    print("-" * 68)
+    print(f"{'Origin (Supply)':<20} -> {'Destination (Demand)':<20} | {'Shipped':<10} | {'Unit Cost':<10}")
+    print("-" * 68)
+    
+    active_routes = 0
+    for i in range(m):
+        for j in range(n):
+            qty = allocation_matrix[i][j]
+            if qty > 1e-4:
+                active_routes += 1
+                s_name = str(supply_names[i]) if i < len(supply_names) else f"Origin {i+1}"
+                d_name = str(demand_names[j]) if j < len(demand_names) else f"Dest {j+1}"
+                u_cost = costs[i][j] if i < len(costs) and j < len(costs[i]) else 0
+                print(f"{s_name:<20} -> {d_name:<20} | {qty:<10.1f} | {u_cost:<9.2f}")
+                
+    print("-" * 68)
+    print(f"Total Active Routes : {active_routes}")
+    if final_cost is not None:
+        print(f"Optimal Minimum Cost: {final_cost:,.2f}")
+    if opt_cost_pulp is not None and opt_cost_scipy is not None:
+        diff = abs(opt_cost_pulp - opt_cost_scipy)
+        match_str = "100% PERFECT MATCH (0.00 Error)" if diff < 1e-4 else f"Discrepancy: {diff:.4f}"
+        print(f"Dual Solver Status  : [OK] {match_str}")
+    print("=" * 68)
+
+    # --------------------------------------------------------------------------
+    # 5. Standalone Visualization (Pure English Labels to avoid CJK font issues)
+    # --------------------------------------------------------------------------
+    if HAS_MATPLOTLIB and final_cost is not None:
+        try:
+            fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 6), gridspec_kw={'width_ratios': [1.3, 1]})
+            fig.suptitle(f"Transportation Problem - Optimal Flow Solution (Total Cost: {final_cost:,.2f})", fontsize=13, fontweight='bold')
+            
+            # --- Subplot 1: Bipartite Flow Network ---
+            ax1.set_title("Optimal Transportation Flow Network", fontsize=11, pad=12)
+            y_supply = np.linspace(0.85, 0.15, m) if m > 1 else [0.5]
+            y_demand = np.linspace(0.85, 0.15, n) if n > 1 else [0.5]
+            
+            # Draw flow links
+            max_alloc = max([max(row) for row in allocation_matrix] + [1])
+            for i in range(m):
+                for j in range(n):
+                    qty = allocation_matrix[i][j]
+                    if qty > 1e-4:
+                        lw = 1.0 + 4.0 * (qty / max_alloc)
+                        ax1.annotate("", xy=(0.8, y_demand[j]), xytext=(0.2, y_supply[i]),
+                                     arrowprops=dict(arrowstyle="->", color="#3b82f6", lw=lw, alpha=0.75, mutation_scale=15))
+                        # Edge annotation (flow qty and unit cost)
+                        mid_x = 0.2 + 0.6 * 0.45 + (j * 0.03)
+                        mid_y = y_supply[i] + (y_demand[j] - y_supply[i]) * 0.45
+                        ax1.text(mid_x, mid_y, f"{qty:.0f}u (cost:{costs[i][j]})", fontsize=7.5, color="#1e3a8a",
+                                 ha="center", va="center", bbox=dict(boxstyle="round,pad=0.2", fc="#eff6ff", ec="#bfdbfe", lw=0.8))
+                                 
+            # Draw Supply Nodes (Left)
+            for i in range(m):
+                s_lbl = f"S{i+1}: {supply_names[i]}\\n(Cap: {supply[i]})"
+                ax1.scatter(0.2, y_supply[i], s=700, color="#10b981", edgecolors="#047857", lw=2, zorder=5)
+                ax1.text(0.18, y_supply[i], s_lbl, ha="right", va="center", fontsize=8.5, fontweight="semibold")
+
+            # Draw Demand Nodes (Right)
+            for j in range(n):
+                d_lbl = f"D{j+1}: {demand_names[j]}\\n(Req: {demand[j]})"
+                ax1.scatter(0.8, y_demand[j], s=700, color="#f59e0b", edgecolors="#b45309", lw=2, zorder=5)
+                ax1.text(0.82, y_demand[j], d_lbl, ha="left", va="center", fontsize=8.5, fontweight="semibold")
+
+            ax1.set_xlim(-0.15, 1.15)
+            ax1.set_ylim(0, 1)
+            ax1.axis('off')
+            
+            # --- Subplot 2: Capacity & Demand Fulfillment Bar Chart ---
+            ax2.set_title("Supply & Demand Fulfillment", fontsize=11, pad=12)
+            categories = [f"S{i+1}" for i in range(m)] + [f"D{j+1}" for j in range(n)]
+            targets = supply + demand
+            actuals = [sum(allocation_matrix[i]) for i in range(m)] + [sum(allocation_matrix[i][j] for i in range(m)) for j in range(n)]
+            
+            x_pos = np.arange(len(categories))
+            width = 0.35
+            ax2.bar(x_pos - width/2, targets, width, label='Capacity / Requirement', color='#94a3b8', edgecolor='#64748b')
+            ax2.bar(x_pos + width/2, actuals, width, label='Allocated Flow', color='#3b82f6', edgecolor='#1d4ed8')
+            
+            ax2.set_xticks(x_pos)
+            ax2.set_xticklabels(categories, fontsize=9)
+            ax2.set_xlabel("Facility Nodes (S = Supply, D = Demand)", fontsize=9)
+            ax2.set_ylabel("Quantity (Units / Tons)", fontsize=9)
+            ax2.legend(loc='upper right', frameon=True, fontsize=8.5)
+            ax2.grid(True, linestyle='--', alpha=0.3, axis='y')
+            
+            plt.tight_layout()
+            output_img = "transportation_solution.png"
+            plt.savefig(output_img, dpi=300, bbox_inches='tight')
+            print(f"[Visualization] Flow diagram saved successfully to '{output_img}'.")
+            
+            # Display plot if GUI is available
+            if "DISPLAY" in os.environ or os.name == 'nt' or sys.platform == 'darwin':
+                try:
+                    plt.show()
+                except Exception:
+                    pass
+        except Exception as e:
+            print(f"[Visualization Notice] Matplotlib rendering skipped: {e}")
+
+    return final_cost, allocation_matrix
+
 
 if __name__ == "__main__":
     solve_transportation()
